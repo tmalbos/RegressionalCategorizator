@@ -102,7 +102,10 @@ def _pool_key(grid_key: str, size: int, seed: int, features: dict[str, Feature])
 
 
 def _grid_key(grid: Grid) -> str:
-    return _digest([grid.shape, list(grid.transform)[:6], grid.crs.to_wkt()])
+    key = [grid.shape, list(grid.transform)[:6], grid.crs.to_wkt()]
+    if grid.regions:
+        key.append([region.metadata() for region in grid.regions])
+    return _digest(key)
 
 
 def load_prepared_pool(output_dir: Path, config: dict) -> tuple[pd.DataFrame, Grid, dict[str, Feature]]:

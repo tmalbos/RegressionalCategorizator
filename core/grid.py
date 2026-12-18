@@ -3,6 +3,8 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
+from math import ceil, isclose, isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,8 +13,8 @@ import rasterio
 import yaml
 from pyproj import CRS, Transformer
 from rasterio.merge import merge
-from rasterio.transform import Affine, rowcol, xy
-from rasterio.warp import Resampling, calculate_default_transform, reproject
+from rasterio.transform import Affine, array_bounds, from_origin, rowcol, xy
+from rasterio.warp import Resampling, calculate_default_transform, reproject, transform_bounds
 from rasterio.windows import Window
 
 
@@ -21,6 +23,11 @@ _FORMATS = {
     "categorical": ("int32", -1, Resampling.nearest),
 }
 _MEMORY_LIMIT_BYTES = 2_000_000_000
+_LONLAT = CRS.from_epsg(4326)
+_OUTSIDE = -1e15
+_TOUCH_DEGREES = 0.01
+_MARGIN_DEGREES = 0.1
+_GAP_MARGIN_ROWS = 4
 
 
 def _layer_files(path: str) -> tuple[Path, ...]:
@@ -92,37 +99,129 @@ def load_config(config_path: str | Path) -> dict:
     return config
 
 
+@lru_cache(maxsize=None)
+def _projector(source: CRS, target: CRS) -> Transformer:
+    return Transformer.from_crs(source, target, always_xy=True)
+
+
+@dataclass(frozen=True)
+class Region:
+    """One contiguous area on its own meter grid, stacked into a multi-region Grid."""
+    name: str
+    crs: CRS
+    transform: Affine
+    shape: tuple[int, int]
+    row_start: int
+
+    def metadata(self) -> dict:
+        return {"name": self.name, "crs": self.crs.to_wkt(), "transform": list(self.transform)[:6],
+                "shape": list(self.shape), "row_start": self.row_start}
+
+    @classmethod
+    def from_metadata(cls, data: dict) -> "Region":
+        return cls(data["name"], CRS.from_wkt(data["crs"]), Affine(*data["transform"]),
+                   tuple(data["shape"]), data["row_start"])
+
+
 @dataclass(frozen=True)
 class Grid:
+    """A single meter grid, or several regions stacked into one pixel canvas.
+
+    With regions, transform maps canvas pixels to a plane in meters in which regions are
+    separated by empty rows, and every lookup is routed to the region that holds the point.
+    """
     shape: tuple[int, int]
     transform: Affine
     crs: CRS
-    _from_lonlat: Transformer = field(init=False, repr=False, compare=False)
-    _to_lonlat: Transformer = field(init=False, repr=False, compare=False)
+    regions: tuple[Region, ...] = ()
+    _from_lonlat: Transformer | None = field(init=False, repr=False, compare=False)
+    _to_lonlat: Transformer | None = field(init=False, repr=False, compare=False)
+    _region_from_lonlat: tuple = field(init=False, repr=False, compare=False)
+    _region_to_lonlat: tuple = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "_from_lonlat", Transformer.from_crs(4326, self.crs, always_xy=True))
-        object.__setattr__(self, "_to_lonlat", Transformer.from_crs(self.crs, 4326, always_xy=True))
+        single = not self.regions
+        object.__setattr__(self, "_from_lonlat",
+                           Transformer.from_crs(4326, self.crs, always_xy=True) if single else None)
+        object.__setattr__(self, "_to_lonlat",
+                           Transformer.from_crs(self.crs, 4326, always_xy=True) if single else None)
+        object.__setattr__(self, "_region_from_lonlat",
+                           tuple(_projector(_LONLAT, region.crs) for region in self.regions))
+        object.__setattr__(self, "_region_to_lonlat",
+                           tuple(_projector(region.crs, _LONLAT) for region in self.regions))
 
     @property
     def pixel_size_m(self) -> tuple[float, float]:
         return (float(np.hypot(self.transform.a, self.transform.d)),
                 float(np.hypot(self.transform.b, self.transform.e)))
 
+    @property
+    def area_pixels(self) -> int:
+        if not self.regions:
+            return self.shape[0] * self.shape[1]
+        return sum(region.shape[0] * region.shape[1] for region in self.regions)
+
+    def metadata(self) -> dict:
+        data = {"shape": list(self.shape), "transform": list(self.transform)[:6],
+                "crs": self.crs.to_wkt()}
+        if self.regions:
+            data["regions"] = [region.metadata() for region in self.regions]
+        return data
+
+    @classmethod
+    def from_metadata(cls, data: dict) -> "Grid":
+        regions = tuple(Region.from_metadata(region) for region in data.get("regions", ()))
+        return cls(tuple(data["shape"]), Affine(*data["transform"]), CRS.from_wkt(data["crs"]), regions)
+
     def lonlat_to_xy(self, lon, lat):
-        return self._from_lonlat.transform(lon, lat, errcheck=True)
+        if not self.regions:
+            return self._from_lonlat.transform(lon, lat, errcheck=True)
+        scalar = np.ndim(lon) == 0 and np.ndim(lat) == 0
+        lon = np.atleast_1d(np.asarray(lon, dtype=np.float64))
+        lat = np.atleast_1d(np.asarray(lat, dtype=np.float64))
+        x = np.full(lon.shape, _OUTSIDE)
+        y = np.full(lon.shape, _OUTSIDE)
+        pending = np.ones(lon.shape, dtype=bool)
+        for region, project in zip(self.regions, self._region_from_lonlat):
+            index = np.flatnonzero(pending)
+            if not index.size:
+                break
+            east, north = project.transform(lon[index], lat[index])
+            with np.errstate(invalid="ignore"):
+                col, row = ~region.transform * (np.asarray(east), np.asarray(north))
+                height, width = region.shape
+                inside = (col >= 0) & (col < width) & (row >= 0) & (row < height)
+            found = index[inside]
+            x[found], y[found] = self.transform * (col[inside], row[inside] + region.row_start)
+            pending[found] = False
+        return (float(x[0]), float(y[0])) if scalar else (x, y)
 
     def lonlat_to_rowcol(self, lon, lat):
         x, y = self.lonlat_to_xy(lon, lat)
         return rowcol(self.transform, x, y)
 
     def rowcol_to_lonlat(self, row, col):
-        x, y = xy(self.transform, row, col)
-        return self._to_lonlat.transform(x, y, errcheck=True)
+        if not self.regions:
+            x, y = xy(self.transform, row, col)
+            return self._to_lonlat.transform(x, y, errcheck=True)
+        scalar = np.ndim(row) == 0 and np.ndim(col) == 0
+        row = np.atleast_1d(np.asarray(row))
+        col = np.atleast_1d(np.asarray(col))
+        lon = np.full(row.shape, np.nan)
+        lat = np.full(row.shape, np.nan)
+        for region, project in zip(self.regions, self._region_to_lonlat):
+            height, width = region.shape
+            local = row - region.row_start
+            mine = (local >= 0) & (local < height) & (col >= 0) & (col < width)
+            if mine.any():
+                east, north = region.transform * (col[mine] + 0.5, local[mine] + 0.5)
+                lon[mine], lat[mine] = project.transform(east, north, errcheck=True)
+        return (float(lon[0]), float(lat[0])) if scalar else (lon, lat)
 
     def row_window(self, start: int, stop: int) -> "Grid":
         """Return the grid for a full-width slice of rows."""
-        return replace(self, shape=(stop - start, self.shape[1]),
+        regions = tuple(replace(region, row_start=region.row_start - start) for region in self.regions)
+        return replace(self, shape=(stop - start, self.shape[1]), regions=regions,
                        transform=self.transform * Affine.translation(0, start))
 
 
@@ -193,31 +292,143 @@ def _mosaic(files: tuple[Path, ...], folder: Path, kind: str, override: float | 
     return destination
 
 
-def _reference_grid(reference, working_crs: str) -> Grid:
-    source_crs = CRS.from_user_input(reference.crs)
+@dataclass(frozen=True)
+class _Tile:
+    path: Path
+    crs: CRS
+    res: tuple[float, float]
+    lonlat: tuple[float, float, float, float]
+
+
+def _tile_info(path: Path) -> _Tile:
+    with rasterio.open(path) as source:
+        if source.crs is None:
+            raise ValueError(f"Layer file {path} has no CRS.")
+        crs = CRS.from_user_input(source.crs)
+        lonlat = transform_bounds(source.crs, 4326, *source.bounds, densify_pts=21)
+        return _Tile(path, crs, source.res, tuple(lonlat))
+
+
+def _touching(first: _Tile, second: _Tile) -> bool:
+    return (first.lonlat[0] <= second.lonlat[2] + _TOUCH_DEGREES
+            and second.lonlat[0] <= first.lonlat[2] + _TOUCH_DEGREES
+            and first.lonlat[1] <= second.lonlat[3] + _TOUCH_DEGREES
+            and second.lonlat[1] <= first.lonlat[3] + _TOUCH_DEGREES)
+
+
+def _clusters(tiles: list[_Tile]) -> list[list[_Tile]]:
+    """Group tiles into contiguous areas, in order of each area's first file."""
+    parent = list(range(len(tiles)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for first in range(len(tiles)):
+        for second in range(first + 1, len(tiles)):
+            if _touching(tiles[first], tiles[second]):
+                parent[find(second)] = find(first)
+    groups = {}
+    for index, tile in enumerate(tiles):
+        groups.setdefault(find(index), []).append(tile)
+    return list(groups.values())
+
+
+def _same_crs_groups(tiles: list[_Tile]) -> list[list[_Tile]]:
+    groups = []
+    for tile in tiles:
+        for group in groups:
+            if group[0].crs == tile.crs:
+                group.append(tile)
+                break
+        else:
+            groups.append([tile])
+    return groups
+
+
+def _lonlat_box(tiles: list[_Tile]) -> tuple[float, float, float, float]:
+    return (min(tile.lonlat[0] for tile in tiles), min(tile.lonlat[1] for tile in tiles),
+            max(tile.lonlat[2] for tile in tiles), max(tile.lonlat[3] for tile in tiles))
+
+
+def _region_crs(tiles: list[_Tile], working_crs: str) -> CRS:
+    source_crs = tiles[0].crs
     crs = source_crs
     if working_crs != "auto":
         crs = CRS.from_user_input(working_crs)
-    elif source_crs.is_geographic:
-        x, y = reference.transform * (reference.width / 2, reference.height / 2)
-        lon, lat = Transformer.from_crs(source_crs, 4326, always_xy=True).transform(x, y)
+    elif source_crs.is_geographic or any(tile.crs != source_crs for tile in tiles):
+        west, south, east, north = _lonlat_box(tiles)
+        lon, lat = (west + east) / 2, (south + north) / 2
         zone = min(60, max(1, int((lon + 180) // 6) + 1))
         crs = CRS.from_epsg((32600 if lat >= 0 else 32700) + zone)
 
     if not crs.is_projected or any(axis.unit_conversion_factor != 1 for axis in crs.axis_info):
         raise ValueError("Set grid.working_crs to a projected CRS with meter units.")
-    if crs == source_crs:
-        return Grid(reference.shape, reference.transform, crs)
-    transform, width, height = calculate_default_transform(
-        reference.crs, crs, reference.width, reference.height, *reference.bounds)
-    return Grid((height, width), transform, crs)
+    return crs
 
 
-def _align(source, grid: Grid, kind: str, destination) -> None:
+def _region_grid(mosaics: list[Path], crs: CRS, resolution: float | None) -> tuple[tuple[int, int], Affine]:
+    sources = []
+    for path in mosaics:
+        with rasterio.open(path) as reference:
+            sources.append((reference.crs, reference.width, reference.height,
+                            reference.bounds, reference.transform))
+    candidates = []
+    for source_crs, width, height, bounds, transform in sources:
+        if CRS.from_user_input(source_crs) == crs and (
+                resolution is None or (isclose(transform.a, resolution, rel_tol=1e-9)
+                                       and isclose(-transform.e, resolution, rel_tol=1e-9))):
+            candidates.append((transform, width, height))
+        else:
+            candidates.append(calculate_default_transform(
+                source_crs, crs, width, height, *bounds, resolution=resolution))
+    if len(candidates) == 1:
+        transform, width, height = candidates[0]
+        return (height, width), transform
+    boxes = [array_bounds(height, width, transform) for transform, width, height in candidates]
+    pixel = resolution or float(np.median([transform.a for transform, _, _ in candidates]))
+    left, bottom = min(box[0] for box in boxes), min(box[1] for box in boxes)
+    right, top = max(box[2] for box in boxes), max(box[3] for box in boxes)
+    return ((ceil((top - bottom) / pixel), ceil((right - left) / pixel)),
+            from_origin(left, top, pixel, pixel))
+
+
+def _stack_regions(grids, crss, pixel: float, gap: int) -> Grid:
+    regions = []
+    row = 0
+    for number, ((shape, transform), crs) in enumerate(zip(grids, crss), 1):
+        regions.append(Region(f"region_{number:02d}", crs, transform, tuple(shape), row))
+        row += shape[0] + gap
+    width = max(region.shape[1] for region in regions)
+    return Grid((row - gap, width), Affine(pixel, 0, 0, 0, -pixel, 0), regions[0].crs, tuple(regions))
+
+
+def _gap_rows(config: dict, pixel: float) -> int:
+    """Empty rows between regions so neighborhoods and point spacing never reach across them."""
+    features, pool = config.get("features"), config.get("pool")
+    radii = features.get("radii_m") if isinstance(features, dict) else None
+    spacing = pool.get("min_point_spacing_m", 5000) if isinstance(pool, dict) else 5000
+    values = [*(radii if isinstance(radii, list) else []), spacing]
+    distance = max((float(value) for value in values
+                    if type(value) in (int, float) and isfinite(value)), default=0.0)
+    return ceil(distance / pixel) + _GAP_MARGIN_ROWS
+
+
+def _align(source, transform: Affine, crs: CRS, kind: str, destination, first: bool = True) -> None:
     _, nodata, resampling = _FORMATS[kind]
     reproject(rasterio.band(source, 1), destination, src_nodata=nodata,
-              dst_transform=grid.transform, dst_crs=grid.crs, dst_nodata=nodata,
-              resampling=resampling)
+              dst_transform=transform, dst_crs=crs, dst_nodata=nodata,
+              resampling=resampling, init_dest_nodata=first)
+
+
+def _align_sources(sources: list[Path], transform: Affine, crs: CRS, kind: str, destination) -> None:
+    for position, path in enumerate(sources):
+        with rasterio.open(path) as source:
+            _align(source, transform, crs, kind, destination, position == 0)
+    if not sources:
+        destination.fill(_FORMATS[kind][1])
 
 
 def _measure_coverage(layers: dict[str, AlignedLayer], reference_name: str, grid: Grid) -> None:
@@ -235,44 +446,106 @@ def _measure_coverage(layers: dict[str, AlignedLayer], reference_name: str, grid
             covered_counts[name] += np.count_nonzero(valid & reference_valid)
     reference_count = valid_counts[reference_name]
     for name, layer in layers.items():
-        layer.valid_fraction = valid_counts[name] / (height * width)
+        layer.valid_fraction = valid_counts[name] / grid.area_pixels
         layer.reference_coverage = covered_counts[name] / reference_count if reference_count else 0.0
 
 
 @contextmanager
 def load_layers(config: dict) -> Iterator[tuple[Grid, dict[str, AlignedLayer]]]:
-    """Yield the common grid and aligned layers, releasing scratch files on exit."""
+    """Yield the common grid and aligned layers, releasing scratch files on exit.
+
+    Reference tiles that touch form one region each. Regions far apart get their own
+    meter grid and are stacked into a single grid so they share one pool and one model.
+    """
     reference_name = config["grid"]["reference_layer"]
     working_crs = config["grid"].get("working_crs", "auto")
     with TemporaryDirectory(prefix="classifier-grid-") as temporary, ExitStack() as opened:
         scratch = Path(temporary)
-        mosaics = {}
-        for index, layer in enumerate(config["layers"]):
-            files = _layer_files(layer["path"])
-            mosaic = _mosaic(files, scratch / str(index), layer["kind"], layer.get("nodata"))
-            mosaics[layer["name"]] = (files, mosaic)
+        settings = config["layers"]
+        tiles = {layer["name"]: [_tile_info(path) for path in _layer_files(layer["path"])]
+                 for layer in settings}
+        clusters = _clusters(tiles[reference_name])
+        multiple = len(clusters) > 1
+        boxes = [_lonlat_box(cluster) for cluster in clusters]
 
-        with rasterio.open(mosaics[reference_name][1]) as reference:
-            grid = _reference_grid(reference, working_crs)
+        def region_mosaics(index: int, number: int, chosen: list[_Tile]) -> list[Path]:
+            layer = settings[index]
+            return [_mosaic(tuple(tile.path for tile in group), scratch / f"{index}_{number}_{position}",
+                            layer["kind"], layer.get("nodata"))
+                    for position, group in enumerate(_same_crs_groups(chosen))]
+
+        reference_index = next(index for index, layer in enumerate(settings)
+                               if layer["name"] == reference_name)
+        reference_mosaics = [region_mosaics(reference_index, number, cluster)
+                             for number, cluster in enumerate(clusters)]
+        crss = [_region_crs(cluster, working_crs) for cluster in clusters]
+        resolution = None
+        if multiple:
+            resolution = float(np.median([_region_grid(mosaics, crs, None)[1].a
+                                          for mosaics, crs in zip(reference_mosaics, crss)]))
+        grids = [_region_grid(mosaics, crs, resolution) for mosaics, crs in zip(reference_mosaics, crss)]
+        if multiple:
+            grid = _stack_regions(grids, crss, resolution, _gap_rows(config, resolution))
+        else:
+            grid = Grid(grids[0][0], grids[0][1], crss[0])
         height, width = grid.shape
-        use_disk = exceeds_memory_limit(grid, len(mosaics))
+        use_disk = exceeds_memory_limit(grid, len(settings))
+
         aligned = {}
-        for index, layer in enumerate(config["layers"]):
+        for index, layer in enumerate(settings):
             name, kind = layer["name"], layer["kind"]
-            files, mosaic = mosaics[name]
             dtype, nodata, _ = _FORMATS[kind]
-            with rasterio.open(mosaic) as source:
-                if use_disk:
-                    path = scratch / f"aligned_{index}.tif"
-                    with rasterio.open(path, "w", driver="GTiff", width=width, height=height,
-                                       count=1, dtype=dtype, nodata=nodata, crs=grid.crs,
-                                       transform=grid.transform, tiled=True, BIGTIFF="IF_SAFER") as target:
-                        _align(source, grid, kind, rasterio.band(target, 1))
-                    data = opened.enter_context(rasterio.open(path))
-                else:
-                    data = np.empty(grid.shape, dtype=dtype)
-                    _align(source, grid, kind, data)
-                aligned[name] = AlignedLayer(kind, files, source.crs.to_string(), source.res, data)
+            sources = []
+            for number, box in enumerate(boxes):
+                if name == reference_name:
+                    sources.append(reference_mosaics[number])
+                    continue
+                chosen = tiles[name]
+                if multiple:
+                    west, south, east, north = box
+                    margin = _MARGIN_DEGREES
+                    chosen = [tile for tile in chosen
+                              if tile.lonlat[0] <= east + margin and tile.lonlat[2] >= west - margin
+                              and tile.lonlat[1] <= north + margin and tile.lonlat[3] >= south - margin]
+                sources.append(region_mosaics(index, number, chosen))
+            targets = ([(region.transform, region.crs, region.shape, region.row_start)
+                        for region in grid.regions] if multiple
+                       else [(grid.transform, grid.crs, grid.shape, 0)])
+
+            if use_disk:
+                path = scratch / f"aligned_{index}.tif"
+                with rasterio.open(path, "w", driver="GTiff", width=width, height=height,
+                                   count=1, dtype=dtype, nodata=nodata, crs=grid.crs,
+                                   transform=grid.transform, tiled=True, BIGTIFF="IF_SAFER") as target:
+                    if multiple:
+                        for _, block in target.block_windows(1):
+                            target.write(np.full((block.height, block.width), nodata, dtype=dtype),
+                                         1, window=block)
+                    for (transform, crs, shape, row), mosaics in zip(targets, sources):
+                        if multiple:
+                            values = np.empty(shape, dtype=dtype)
+                            _align_sources(mosaics, transform, crs, kind, values)
+                            target.write(values, 1, window=Window(0, row, shape[1], shape[0]))
+                        else:
+                            _align_sources(mosaics, transform, crs, kind, rasterio.band(target, 1))
+                data = opened.enter_context(rasterio.open(path))
+            else:
+                data = np.full(grid.shape, nodata, dtype=dtype) if multiple else np.empty(grid.shape, dtype=dtype)
+                for (transform, crs, shape, row), mosaics in zip(targets, sources):
+                    if multiple:
+                        values = np.empty(shape, dtype=dtype)
+                        _align_sources(mosaics, transform, crs, kind, values)
+                        data[row:row + shape[0], :shape[1]] = values
+                    else:
+                        _align_sources(mosaics, transform, crs, kind, data)
+            for mosaics in sources:
+                for mosaic in mosaics:
+                    mosaic.unlink(missing_ok=True)
+
+            names = sorted({tile.crs.to_string() for tile in tiles[name]})
+            original_crs = names[0] if len(names) == 1 else f"{len(names)} different CRS"
+            aligned[name] = AlignedLayer(kind, tuple(_layer_files(layer["path"])), original_crs,
+                                         tiles[name][0].res, data)
         _measure_coverage(aligned, reference_name, grid)
         yield grid, aligned
 
@@ -286,7 +559,12 @@ def format_grid_summary(grid: Grid, layers: dict[str, AlignedLayer]) -> str:
     """Return original layer metadata and coverage for the interface to display."""
     dx, dy = grid.pixel_size_m
     height, width = grid.shape
-    lines = [f"Grid {width} x {height}, {grid.crs.to_string()}, {dx:g} x {dy:g} m pixels"]
+    if grid.regions:
+        lines = [f"Grid {width} x {height}, {len(grid.regions)} regions stacked, {dx:g} x {dy:g} m pixels"]
+        lines.extend(f"  {region.name}: {region.crs.to_string()} | {region.shape[1]} x {region.shape[0]} pixels"
+                     for region in grid.regions)
+    else:
+        lines = [f"Grid {width} x {height}, {grid.crs.to_string()}, {dx:g} x {dy:g} m pixels"]
     for name, layer in layers.items():
         original_dx, original_dy = layer.original_pixel_size
         lines.append(f"  {name} ({layer.kind}) | {layer.original_crs} | "

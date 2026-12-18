@@ -21,23 +21,29 @@ from .stopping import StopResult
 _WINDOW_PIXELS = 65_536
 
 
-def _write_map(path: Path, grid: Grid, features: dict[str, Feature], model: FittedModel) -> None:
+def _write_map(folder: Path, grid: Grid, features: dict[str, Feature], model: FittedModel) -> None:
     arrays = {name: (feature.kind, feature.read()) for name, feature in features.items()}
     height, width = grid.shape
     rows_per_window = max(1, _WINDOW_PIXELS // width)
-    with rasterio.open(path, "w", driver="GTiff", height=height, width=width, count=1,
-                       dtype="uint8", crs=grid.crs, transform=grid.transform, nodata=0,
-                       compress="deflate", BIGTIFF="IF_SAFER") as raster:
-        for start in range(0, height, rows_per_window):
-            stop = min(start + rows_per_window, height)
-            valid = valid_pixels(arrays, start, stop, width)
-            codes = np.zeros(valid.shape, dtype="uint8")
-            if valid.any():
-                inputs = pd.DataFrame({name: arrays[name][1][start:stop][valid]
-                                       for name in model.feature_names},
-                                      index=pd.RangeIndex(np.count_nonzero(valid)))
-                codes[valid] = model.predict(inputs) + 1
-            raster.write(codes, 1, window=Window(0, start, width, stop - start))
+    if grid.regions:
+        targets = [(folder / f"classified_map_{region.name}.tif", region.crs, region.transform,
+                    region.row_start, *region.shape) for region in grid.regions]
+    else:
+        targets = [(folder / "classified_map.tif", grid.crs, grid.transform, 0, height, width)]
+    for path, crs, transform, top, rows, columns in targets:
+        with rasterio.open(path, "w", driver="GTiff", height=rows, width=columns, count=1,
+                           dtype="uint8", crs=crs, transform=transform, nodata=0,
+                           compress="deflate", BIGTIFF="IF_SAFER") as raster:
+            for start in range(top, top + rows, rows_per_window):
+                stop = min(start + rows_per_window, top + rows)
+                valid = valid_pixels(arrays, start, stop, width)
+                codes = np.zeros(valid.shape, dtype="uint8")
+                if valid.any():
+                    inputs = pd.DataFrame({name: arrays[name][1][start:stop][valid]
+                                           for name in model.feature_names},
+                                          index=pd.RangeIndex(np.count_nonzero(valid)))
+                    codes[valid] = model.predict(inputs) + 1
+                raster.write(codes[:, :columns], 1, window=Window(0, start - top, columns, stop - start))
 
 
 def _summary(config: dict, labels: pd.DataFrame, model: FittedModel,
@@ -105,7 +111,7 @@ def write_report(output_dir: Path, config: dict, grid: Grid, features: dict[str,
         pd.DataFrame(matrix, index=names, columns=names).to_csv(folder / "confusion_matrix.csv")
         errors.to_csv(folder / "misclassified.csv", index=False)
         joblib.dump(model, folder / "model_final.joblib", compress=3)
-        _write_map(folder / "classified_map.tif", grid, features, model)
+        _write_map(folder, grid, features, model)
         report.mkdir(exist_ok=True)
         for artifact in folder.iterdir():
             artifact.replace(report / artifact.name)

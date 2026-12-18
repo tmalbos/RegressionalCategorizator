@@ -16,8 +16,6 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import numpy as np
-from pyproj import CRS
-from rasterio.transform import Affine
 from rasterio.windows import Window
 
 from . import generic_features as generic
@@ -171,7 +169,8 @@ def read_cached_features(output_dir: Path, names: list[str], base_names: set[str
             metadata = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
             if metadata["array"] != _array_identity(path) or metadata["kind"] not in _DTYPES:
                 raise ValueError("Feature file does not match its metadata.")
-            current_grid = {key: metadata[key] for key in ("shape", "transform", "crs")}
+            current_grid = {key: metadata[key] for key in ("shape", "transform", "crs", "regions")
+                            if key in metadata}
             if grid_metadata is None:
                 grid_metadata = current_grid
             if grid_metadata != current_grid:
@@ -179,9 +178,7 @@ def read_cached_features(output_dir: Path, names: list[str], base_names: set[str
             features[name] = Feature(name, metadata["kind"], name in base_names, path, metadata["key"])
         except (OSError, ValueError, TypeError, KeyError) as error:
             raise ValueError(f"Cannot read the cached feature {name!r}. Run init again.") from error
-    grid = Grid(tuple(grid_metadata["shape"]), Affine(*grid_metadata["transform"]),
-                CRS.from_wkt(grid_metadata["crs"]))
-    return grid, features
+    return Grid.from_metadata(grid_metadata), features
 
 
 def _windows(grid: Grid, windowed: bool, overlap: int):
@@ -274,8 +271,7 @@ def compute_features(config_path: str | Path, config: dict, grid: Grid,
 
     cache_dir = Path(config["output_dir"]) / "feature_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    grid_metadata = {"shape": list(grid.shape), "transform": list(grid.transform)[:6],
-                     "crs": grid.crs.to_wkt()}
+    grid_metadata = grid.metadata()
     layer_settings = {layer["name"]: layer for layer in config["layers"]}
     layer_identities = {
         name: {
