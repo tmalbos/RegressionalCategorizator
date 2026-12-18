@@ -1,0 +1,112 @@
+"""Export the model, validation results, and classified grid for a completed batch."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import joblib
+import numpy as np
+import pandas as pd
+import rasterio
+from rasterio.windows import Window
+from sklearn.metrics import confusion_matrix
+import yaml
+
+from .grid import Grid
+from .modeling import FittedModel
+from .pool import valid_pixels
+from .registry import Feature
+from .stopping import StopResult
+
+
+_WINDOW_PIXELS = 65_536
+
+
+def _write_map(path: Path, grid: Grid, features: dict[str, Feature], model: FittedModel) -> None:
+    arrays = {name: (feature.kind, feature.read()) for name, feature in features.items()}
+    height, width = grid.shape
+    rows_per_window = max(1, _WINDOW_PIXELS // width)
+    with rasterio.open(path, "w", driver="GTiff", height=height, width=width, count=1,
+                       dtype="uint8", crs=grid.crs, transform=grid.transform, nodata=0,
+                       compress="deflate", BIGTIFF="IF_SAFER") as raster:
+        for start in range(0, height, rows_per_window):
+            stop = min(start + rows_per_window, height)
+            valid = valid_pixels(arrays, start, stop, width)
+            codes = np.zeros(valid.shape, dtype="uint8")
+            if valid.any():
+                inputs = pd.DataFrame({name: arrays[name][1][start:stop][valid]
+                                       for name in model.feature_names},
+                                      index=pd.RangeIndex(np.count_nonzero(valid)))
+                codes[valid] = model.predict(inputs) + 1
+            raster.write(codes, 1, window=Window(0, start, width, stop - start))
+
+
+def _summary(config: dict, labels: pd.DataFrame, model: FittedModel,
+             batch_id: int, stopping: StopResult) -> str:
+    categories = config["categories"]
+    counts = labels["category"].value_counts()
+    lines = [f"Model batch: {batch_id}", f"Labels: {len(labels)}", "Labels per category"]
+    lines.extend(f"  {name}: {counts.get(name, 0)}" for name in categories["names"])
+    lines.extend(("", "Cross-validated scores"))
+    if model.scores:
+        if categories["ordered"]:
+            metrics = (("Mean absolute category error", "mean_absolute_category_error"),
+                       ("Accuracy", "accuracy"))
+        else:
+            metrics = (("Accuracy", "accuracy"), ("Macro-F1", "macro_f1"))
+        for role, (label, key) in zip(("Primary", "Secondary"), metrics):
+            lines.append(f"  {role} metric ({label}): {model.scores[key]:.4f}")
+        repeats = len(model.cv_predictions)
+        lines.append(f"  Confusion matrix counts all {repeats * len(labels)} held-out predictions "
+                     f"across {repeats} validation repeat(s). Rows are true categories.")
+    else:
+        lines.append("  Unavailable. The confusion matrix contains zero held-out predictions.")
+    lines.append("")
+    if stopping.agreement is None:
+        lines.append("Recent agreement before labeling: Unavailable")
+    else:
+        lines.append(f"Recent agreement before labeling: {stopping.agreement:.1%} "
+                     f"across {stopping.prediction_count} predictions")
+    if stopping.agreement_within_one is not None:
+        lines.append(f"Recent agreement within one category: {stopping.agreement_within_one:.1%}")
+    lines.append(f"Stop verdict: {stopping.verdict}")
+    lines.extend(("", "Model input features in order"))
+    lines.extend(f"  {name}" for name in model.feature_names or ("None (constant prediction)",))
+    lines.extend(("", "Raster category codes", "  0: nodata"))
+    lines.extend(f"  {code}: {name}" for code, name in enumerate(categories["names"], 1))
+    lines.extend(("", "Configuration", yaml.safe_dump(config, sort_keys=False, allow_unicode=True)))
+    return "\n".join(lines)
+
+
+def write_report(output_dir: Path, config: dict, grid: Grid, features: dict[str, Feature],
+                 model: FittedModel, labels: pd.DataFrame, values: pd.DataFrame, *,
+                 batch_id: int, stopping: StopResult) -> Path:
+    """Write the six report files using the model's labeled points in training order."""
+    names = config["categories"]["names"]
+    if len(names) > np.iinfo(np.uint8).max:
+        raise ValueError("A uint8 report map supports at most 255 categories.")
+    targets = labels["category"].map({name: index for index, name in enumerate(names)}).to_numpy()
+    held_out = model.cv_predictions
+    if held_out is None:
+        matrix = np.zeros((len(names), len(names)), dtype=np.int64)
+    else:
+        matrix = confusion_matrix(np.tile(targets, len(held_out)), held_out.ravel(),
+                                  labels=np.arange(len(names)))
+    predictions = model.predict(values)
+    wrong = predictions != targets
+    errors = labels.loc[wrong, ["point_id", "lat", "lon", "category", "evidence"]].copy()
+    errors["prediction"] = np.asarray(names)[predictions[wrong]]
+
+    report = output_dir / "report"
+    with TemporaryDirectory(prefix=".report-", dir=output_dir) as temporary:
+        folder = Path(temporary)
+        (folder / "rule.txt").write_text(model.rule + "\n", encoding="utf-8")
+        (folder / "summary.txt").write_text(_summary(config, labels, model, batch_id, stopping),
+                                           encoding="utf-8")
+        pd.DataFrame(matrix, index=names, columns=names).to_csv(folder / "confusion_matrix.csv")
+        errors.to_csv(folder / "misclassified.csv", index=False)
+        joblib.dump(model, folder / "model_final.joblib", compress=3)
+        _write_map(folder / "classified_map.tif", grid, features, model)
+        report.mkdir(exist_ok=True)
+        for artifact in folder.iterdir():
+            artifact.replace(report / artifact.name)
+    return report

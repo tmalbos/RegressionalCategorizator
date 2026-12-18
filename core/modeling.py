@@ -1,0 +1,300 @@
+"""Search, score, and describe models for a configured category set."""
+
+from dataclasses import dataclass
+from inspect import signature
+from itertools import combinations
+import re
+import warnings
+
+import numpy as np
+import pandas as pd
+from scipy.linalg import qr
+from sklearn.base import BaseEstimator, ClassifierMixin, clone
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error
+from sklearn.model_selection import LeaveOneOut, RepeatedKFold, RepeatedStratifiedKFold
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.tree import DecisionTreeClassifier, export_text
+from statsmodels.miscmodels.ordinal_model import OrderedModel
+from statsmodels.tools.sm_exceptions import ConvergenceWarning
+
+
+@dataclass(frozen=True)
+class FittedModel:
+    pipeline: Pipeline
+    feature_names: tuple[str, ...]
+    level: int
+    rule: str
+    scores: dict[str, float]
+    point_ids: tuple[str, ...]
+    cv_predictions: np.ndarray | None  # One row per repeat, in point_ids order.
+
+    def predict(self, points: pd.DataFrame) -> np.ndarray:
+        return self.pipeline.predict(points.loc[:, list(self.feature_names)])
+
+    def predict_proba(self, points: pd.DataFrame) -> np.ndarray:
+        return self.pipeline.predict_proba(points.loc[:, list(self.feature_names)])
+
+
+class _OrdinalFitError(ValueError):
+    pass
+
+
+class _OrdinalLogistic(ClassifierMixin, BaseEstimator):
+    def fit(self, X: np.ndarray, y: np.ndarray):
+        self.classes_, counts = np.unique(y, return_counts=True)
+        self.class_prior_ = counts / counts.sum()
+        # Centering for the rank check also detects columns that encode an intercept.
+        centered = X - X.mean(axis=0)
+        _, r, order = qr(centered, mode="economic", pivoting=True)
+        diagonal = np.abs(np.diag(r))
+        tolerance = max(X.shape) * np.finfo(float).eps * max(diagonal.max(initial=0), np.sqrt(len(X)))
+        self.columns_ = np.sort(order[:np.count_nonzero(diagonal > tolerance)])
+        if self.columns_.size:
+            self.model_ = OrderedModel(y, X[:, self.columns_], distr="logit")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", ConvergenceWarning)
+                result = self.model_.fit(method="bfgs", disp=False, maxiter=300, skip_hessian=True)
+            self.params_ = np.asarray(result.params)
+            if not result.mle_retvals["converged"] or not np.isfinite(self.params_).all():
+                raise _OrdinalFitError("Ordinal logistic optimization did not converge.")
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        if not self.columns_.size:
+            return np.tile(self.class_prior_, (len(X), 1))
+        return self.model_.predict(self.params_, exog=X[:, self.columns_])
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return self.classes_[self.predict_proba(X).argmax(axis=1)]
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    level: int
+    names: tuple[str, ...]
+    estimator: BaseEstimator
+
+    def pipeline(self, kinds: dict[str, str]) -> Pipeline:
+        if not self.names:
+            return Pipeline([("estimator", self.estimator)])
+        continuous = [name for name in self.names if kinds[name] == "continuous"]
+        categorical = [name for name in self.names if kinds[name] == "categorical"]
+        preprocess = ColumnTransformer([
+            ("continuous", StandardScaler(), continuous),
+            ("categorical", OneHotEncoder(handle_unknown="ignore"), categorical),
+        ], sparse_threshold=0)
+        return Pipeline([("features", preprocess), ("estimator", self.estimator)])
+
+
+def _validation_splits(target: np.ndarray, counts: np.ndarray, seed: int):
+    if len(target) < 30:
+        return list(LeaveOneOut().split(target))
+    folds = max(2, min(5, int(counts.min())))
+    if counts.max() < folds:
+        return list(RepeatedKFold(n_splits=folds, random_state=seed).split(target))
+    with warnings.catch_warnings():
+        # A singleton cannot appear in both training folds. Keep its held-out test.
+        warnings.filterwarnings("ignore", message="The least populated class in y has only.*",
+                                category=UserWarning)
+        return list(RepeatedStratifiedKFold(n_splits=folds, random_state=seed).split(target, target))
+
+
+def _evaluate(candidate, points, target, kinds, splits, classes, ordered):
+    if not splits:
+        return {}, None
+    data = points.loc[:, list(candidate.names)]
+    pipeline = candidate.pipeline(kinds)
+    predictions = []
+    repeat = np.empty_like(target)
+    tested = 0
+    for train, test in splits:
+        if np.all(target[train] == target[train[0]]):
+            repeat[test] = target[train[0]]
+        else:
+            fitted = clone(pipeline).fit(data.iloc[train], target[train])
+            repeat[test] = fitted.predict(data.iloc[test])
+        tested += len(test)
+        if tested == len(target):
+            predictions.append(repeat.copy())
+            tested = 0
+    predictions = np.stack(predictions)
+    actual = np.tile(target, len(predictions))
+    predicted = predictions.ravel()
+    scores = {"accuracy": float(accuracy_score(actual, predicted))}
+    if ordered:
+        scores["mean_absolute_category_error"] = float(mean_absolute_error(actual, predicted))
+    else:
+        scores["macro_f1"] = float(f1_score(actual, predicted, labels=classes,
+                                            average="macro", zero_division=0))
+    return scores, predictions
+
+
+def _l1_logistic(seed: int) -> LogisticRegression:
+    options = {"solver": "saga", "l1_ratio": 1.0, "max_iter": 5000, "random_state": seed}
+    penalty = signature(LogisticRegression).parameters.get("penalty")
+    if penalty is not None and penalty.default != "deprecated":
+        options["penalty"] = "l1"
+    return LogisticRegression(**options)
+
+
+def fit_model(points: pd.DataFrame, target, feature_kinds: dict[str, str],
+              category_names: tuple[str, ...], *, ordered: bool, seed: int,
+              class_names: dict | None = None) -> tuple[FittedModel | None, tuple[str, ...]]:
+    """Use stored label features and category indices in corresponding row order."""
+    target = np.asarray(target, dtype=np.int64)
+    if target.ndim != 1 or len(target) != len(points) or np.any(
+        (target < 0) | (target >= len(category_names))
+    ):
+        raise ValueError("Expected one configured category index per labeled point.")
+    if not len(target):
+        return None, ()
+    seed %= 2**32
+    classes, counts = np.unique(target, return_counts=True)
+    missing = [name for index, name in enumerate(category_names) if index not in classes]
+    notices = []
+    if len(target) < 15:
+        notices.append("Fewer than 15 labels. Treat these scores and the fitted rule as provisional.")
+    if missing:
+        notices.append(f"Categories without labels: {', '.join(missing)}.")
+    if len(target) >= 30 and counts.min() == 1:
+        notices.append("A category has only one label and is absent from some training folds.")
+
+    names = tuple(name for name in feature_kinds if points[name].nunique() > 1)
+    splits = _validation_splits(target, counts, seed) if len(target) > 1 else []
+    evaluated = []
+    ordinal_failed = False
+
+    def loss(scores):
+        if ordered:
+            return scores["mean_absolute_category_error"]
+        return 1 - scores["accuracy"]
+
+    def evaluate(candidate):
+        nonlocal ordinal_failed
+        try:
+            scores, predictions = _evaluate(candidate, points, target, feature_kinds,
+                                            splits, classes, ordered)
+        except _OrdinalFitError:
+            ordinal_failed = True
+            return
+        evaluated.append((loss(scores) if scores else 0, candidate, scores, predictions))
+
+    if len(classes) == 1 or not names:
+        evaluate(_Candidate(1, (), DummyClassifier(strategy="most_frequent")))
+    else:
+        for name in names:
+            evaluate(_Candidate(1, (name,), DecisionTreeClassifier(
+                max_leaf_nodes=len(classes), random_state=seed)))
+        top = [candidate.names[0] for _, candidate, _, _ in sorted(evaluated, key=lambda item: item[0])[:5]]
+        for pair in combinations(top, 2):
+            evaluate(_Candidate(2, pair, DecisionTreeClassifier(max_depth=3, random_state=seed)))
+            logistic = _OrdinalLogistic() if ordered else LogisticRegression(solver="lbfgs", max_iter=1000)
+            evaluate(_Candidate(2, pair, logistic))
+        if len(target) >= 15:
+            for depth in (2, 3, 4):
+                evaluate(_Candidate(3, names, DecisionTreeClassifier(max_depth=depth, random_state=seed)))
+            evaluate(_Candidate(3, names, _l1_logistic(seed)))
+        if len(target) >= 40:
+            evaluate(_Candidate(4, names, RandomForestClassifier(
+                n_estimators=200, max_depth=4, min_samples_leaf=2, random_state=seed)))
+            evaluate(_Candidate(4, names, GradientBoostingClassifier(max_depth=2, random_state=seed)))
+
+    tolerance = 0.05 if ordered else 1 / len(target)
+    while evaluated:
+        best_loss = min(item[0] for item in evaluated)
+        best = min((item for item in evaluated if item[0] <= best_loss + tolerance + 1e-12),
+                   key=lambda item: (item[1].level, len(item[1].names), item[0]))
+        _, candidate, scores, predictions = best
+        try:
+            pipeline = candidate.pipeline(feature_kinds).fit(points.loc[:, list(candidate.names)], target)
+        except _OrdinalFitError:
+            ordinal_failed = True
+            evaluated = [item for item in evaluated if item is not best]
+        else:
+            break
+    if ordinal_failed:
+        notices.append("Some ordinal logistic candidates could not be fitted reliably.")
+    rule = _describe_rule(pipeline, category_names, class_names or {})
+    return FittedModel(pipeline, candidate.names, candidate.level, rule, scores,
+                       tuple(str(point_id) for point_id in points.index), predictions), tuple(notices)
+
+
+def _rule_columns(preprocess: ColumnTransformer, class_names: dict) -> list[tuple]:
+    columns = []
+    for kind, transform, names in preprocess.transformers_:
+        if not names:
+            continue
+        if kind == "continuous":
+            columns.extend((name, None, mean, scale)
+                           for name, mean, scale in zip(names, transform.mean_, transform.scale_))
+        else:
+            for name, codes in zip(names, transform.categories_):
+                display = class_names.get(name, {})
+                for code in codes:
+                    value = int(code)
+                    columns.append((name, display.get(value, display.get(str(value), str(value))), 0, 1))
+    return columns
+
+
+def _linear_score(coefs, intercept, columns) -> str:
+    terms = []
+    for coef, (name, code, mean, scale) in zip(coefs, columns):
+        weight = coef / scale
+        intercept -= weight * mean
+        if weight:
+            term = name if code is None else f"[{name} is {code}]"
+            terms.append(f" {'+' if weight > 0 else '-'} {abs(weight):.8g} * {term}")
+    return f"{intercept:.8g}{''.join(terms)}"
+
+
+def _describe_rule(pipeline: Pipeline, category_names: tuple[str, ...], class_names: dict) -> str:
+    estimator = pipeline.named_steps["estimator"]
+    categories = [category_names[index] for index in estimator.classes_]
+    if isinstance(estimator, DummyClassifier):
+        category = categories[estimator.class_prior_.argmax()]
+        return f"Always predict {category!r}."
+    columns = _rule_columns(pipeline.named_steps["features"], class_names)
+    if isinstance(estimator, DecisionTreeClassifier):
+        rule = export_text(estimator, feature_names=[f"@{index}" for index in range(len(columns))],
+                           class_names=categories, max_depth=estimator.get_depth(), decimals=16)
+
+        def describe_split(match):
+            index, comparison, threshold = match.groups()
+            name, code, mean, scale = columns[int(index)]
+            if code is not None:
+                relation = "is" if comparison == ">" else "is not"
+                return f"{name} {relation} {code}"
+            raw_threshold = float(threshold) * scale + mean
+            return f"{name} {comparison} {raw_threshold:.12g}"
+
+        return re.sub(r"(?m)(?<=--- )@(\d+) (<=|>) +(-?\d+\.\d+)$", describe_split, rule).rstrip()
+    if isinstance(estimator, _OrdinalLogistic):
+        if not estimator.columns_.size:
+            return f"Always predict {categories[estimator.class_prior_.argmax()]!r}."
+        coefs = estimator.params_[:len(estimator.columns_)]
+        score = _linear_score(coefs, 0, [columns[index] for index in estimator.columns_])
+        cuts = estimator.model_.transform_threshold_params(estimator.params_)
+        intervals = [f"  {name!r}: {low:.8g} to {high:.8g}"
+                     for name, low, high in zip(categories, cuts[:-1], cuts[1:])]
+        return "\n".join(["Ordinal logistic rule", f"Score = {score}",
+                          "Probability = sigmoid(upper cutoff - score) - sigmoid(lower cutoff - score).",
+                          "Choose the category with the greatest probability.",
+                          *intervals])
+    if isinstance(estimator, LogisticRegression):
+        scores = [f"  {name!r} = {_linear_score(coefs, intercept, columns)}"
+                  for name, coefs, intercept in zip(categories[-len(estimator.coef_):],
+                                                     estimator.coef_, estimator.intercept_)]
+        if len(estimator.coef_) == 1:
+            scores.insert(0, f"  {categories[0]!r} = 0")
+        return "\n".join(["Logistic rule. Predict the category with the greatest score.", *scores])
+    importance = {}
+    for (name, _, _, _), weight in zip(columns, estimator.feature_importances_):
+        importance[name] = importance.get(name, 0) + weight
+    top = sorted(importance, key=importance.get, reverse=True)[:5]
+    return "\n".join(["No simple rule exists for this ensemble. Most important features:",
+                      *(f"  {name}: {importance[name]:.3f}" for name in top)])
