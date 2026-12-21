@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from math import isfinite
 
+from .categories import label_categories
+
 
 FAILURE_MESSAGE = (
     "The current features cannot separate your categories. Either an important variable is "
@@ -57,7 +59,7 @@ def evaluate_stopping(batches: list[dict], labels: dict[str, dict], category_nam
     for label in labels.values():
         prediction = label.get("model_prediction_before_label")
         if int(label["batch_id"]) in recent and prediction in indices:
-            errors.append(abs(indices[prediction] - indices[label["category"]]))
+            errors.append(min(abs(indices[prediction] - indices[name]) for name in label_categories(label)))
     count = len(errors)
     agreement = sum(error == 0 for error in errors) / count if count else None
     within_one = sum(error <= 1 for error in errors) / count if count and ordered else None

@@ -11,8 +11,9 @@ from rasterio.windows import Window
 from sklearn.metrics import confusion_matrix
 import yaml
 
+from .categories import label_categories
 from .grid import Grid
-from .modeling import FittedModel
+from .modeling import FittedModel, accepted_category
 from .pool import valid_pixels
 from .registry import Feature
 from .stopping import StopResult
@@ -49,8 +50,11 @@ def _write_map(folder: Path, grid: Grid, features: dict[str, Feature], model: Fi
 def _summary(config: dict, labels: pd.DataFrame, model: FittedModel,
              batch_id: int, stopping: StopResult) -> str:
     categories = config["categories"]
-    counts = labels["category"].value_counts()
-    lines = [f"Model batch: {batch_id}", f"Labels: {len(labels)}", "Labels per category"]
+    records = labels.to_dict("records")
+    counts = pd.Series([name for record in records for name in label_categories(record)]).value_counts()
+    both = any(len(label_categories(record)) > 1 for record in records)
+    lines = [f"Model batch: {batch_id}", f"Labels: {len(labels)}",
+             "Labels per category" + (" (a label with two categories counts for both)" if both else "")]
     lines.extend(f"  {name}: {counts.get(name, 0)}" for name in categories["names"])
     lines.extend(("", "Cross-validated scores"))
     if model.scores:
@@ -90,16 +94,22 @@ def write_report(output_dir: Path, config: dict, grid: Grid, features: dict[str,
     names = config["categories"]["names"]
     if len(names) > np.iinfo(np.uint8).max:
         raise ValueError("A uint8 report map supports at most 255 categories.")
-    targets = labels["category"].map({name: index for index, name in enumerate(names)}).to_numpy()
+    codes = {name: index for index, name in enumerate(names)}
+    targets = labels["category"].map(codes).to_numpy()
+    second = labels["category_2"] if "category_2" in labels else pd.Series(np.nan, index=labels.index)
+    alternates = second.map(codes).fillna(-1).astype(np.int64).to_numpy()
     held_out = model.cv_predictions
     if held_out is None:
         matrix = np.zeros((len(names), len(names)), dtype=np.int64)
     else:
-        matrix = confusion_matrix(np.tile(targets, len(held_out)), held_out.ravel(),
-                                  labels=np.arange(len(names)))
+        actual = accepted_category(held_out.ravel(), np.tile(targets, len(held_out)),
+                                   np.tile(alternates, len(held_out)), config["categories"]["ordered"])
+        matrix = confusion_matrix(actual, held_out.ravel(), labels=np.arange(len(names)))
     predictions = model.predict(values)
-    wrong = predictions != targets
+    wrong = (predictions != targets) & (predictions != alternates)
     errors = labels.loc[wrong, ["point_id", "lat", "lon", "category", "evidence"]].copy()
+    errors["category"] = ["; ".join(label_categories(record))
+                          for record in labels.loc[wrong].to_dict("records")]
     errors["prediction"] = np.asarray(names)[predictions[wrong]]
 
     report = output_dir / "report"

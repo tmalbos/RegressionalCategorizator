@@ -104,7 +104,20 @@ def _validation_splits(target: np.ndarray, counts: np.ndarray, seed: int):
         return list(RepeatedStratifiedKFold(n_splits=folds, random_state=seed).split(target, target))
 
 
-def _evaluate(candidate, points, target, kinds, splits, classes, ordered):
+def accepted_category(predicted, target, alternate, ordered: bool):
+    """Return the labeled category that a prediction should be compared with.
+
+    A prediction that matches either category of a two-category label counts as right.
+    A wrong one is compared with the nearer category when ordered, else with the first.
+    """
+    if ordered:
+        closer = (alternate >= 0) & (np.abs(predicted - alternate) < np.abs(predicted - target))
+    else:
+        closer = predicted == alternate
+    return np.where(closer, alternate, target)
+
+
+def _evaluate(candidate, points, target, alternate, kinds, splits, classes, ordered):
     if not splits:
         return {}, None
     data = points.loc[:, list(candidate.names)]
@@ -113,18 +126,22 @@ def _evaluate(candidate, points, target, kinds, splits, classes, ordered):
     repeat = np.empty_like(target)
     tested = 0
     for train, test in splits:
-        if np.all(target[train] == target[train[0]]):
-            repeat[test] = target[train[0]]
+        extra = train[alternate[train] >= 0]
+        rows = np.concatenate([train, extra])
+        labels = np.concatenate([target[train], alternate[extra]])
+        if np.all(labels == labels[0]):
+            repeat[test] = labels[0]
         else:
-            fitted = clone(pipeline).fit(data.iloc[train], target[train])
+            fitted = clone(pipeline).fit(data.iloc[rows], labels)
             repeat[test] = fitted.predict(data.iloc[test])
         tested += len(test)
         if tested == len(target):
             predictions.append(repeat.copy())
             tested = 0
     predictions = np.stack(predictions)
-    actual = np.tile(target, len(predictions))
     predicted = predictions.ravel()
+    actual = accepted_category(predicted, np.tile(target, len(predictions)),
+                               np.tile(alternate, len(predictions)), ordered)
     scores = {"accuracy": float(accuracy_score(actual, predicted))}
     if ordered:
         scores["mean_absolute_category_error"] = float(mean_absolute_error(actual, predicted))
@@ -144,24 +161,38 @@ def _l1_logistic(seed: int) -> LogisticRegression:
 
 def fit_model(points: pd.DataFrame, target, feature_kinds: dict[str, str],
               category_names: tuple[str, ...], *, ordered: bool, seed: int,
-              class_names: dict | None = None) -> tuple[FittedModel | None, tuple[str, ...]]:
-    """Use stored label features and category indices in corresponding row order."""
+              class_names: dict | None = None,
+              alternates=None) -> tuple[FittedModel | None, tuple[str, ...]]:
+    """Use stored label features and category indices in corresponding row order.
+
+    alternates holds each point's second category index, or -1 for none. Both categories
+    are equally valid: the point teaches the model both, and a prediction matching either
+    counts as right in the validation scores.
+    """
     target = np.asarray(target, dtype=np.int64)
     if target.ndim != 1 or len(target) != len(points) or np.any(
         (target < 0) | (target >= len(category_names))
     ):
         raise ValueError("Expected one configured category index per labeled point.")
+    alternate = (np.full(len(target), -1, dtype=np.int64) if alternates is None
+                 else np.asarray(alternates, dtype=np.int64))
+    if alternate.shape != target.shape or np.any(
+        (alternate < -1) | (alternate >= len(category_names)) | (alternate == target)
+    ):
+        raise ValueError("Expected each second category to be -1 or a different configured category index.")
     if not len(target):
         return None, ()
     seed %= 2**32
     classes, counts = np.unique(target, return_counts=True)
-    missing = [name for index, name in enumerate(category_names) if index not in classes]
+    trained = np.concatenate([target, alternate[alternate >= 0]])
+    trained_classes, trained_counts = np.unique(trained, return_counts=True)
+    missing = [name for index, name in enumerate(category_names) if index not in trained_classes]
     notices = []
     if len(target) < 15:
         notices.append("Fewer than 15 labels. Treat these scores and the fitted rule as provisional.")
     if missing:
         notices.append(f"Categories without labels: {', '.join(missing)}.")
-    if len(target) >= 30 and counts.min() == 1:
+    if len(target) >= 30 and trained_counts.min() == 1:
         notices.append("A category has only one label and is absent from some training folds.")
 
     names = tuple(name for name in feature_kinds if points[name].nunique() > 1)
@@ -177,19 +208,19 @@ def fit_model(points: pd.DataFrame, target, feature_kinds: dict[str, str],
     def evaluate(candidate):
         nonlocal ordinal_failed
         try:
-            scores, predictions = _evaluate(candidate, points, target, feature_kinds,
-                                            splits, classes, ordered)
+            scores, predictions = _evaluate(candidate, points, target, alternate, feature_kinds,
+                                            splits, trained_classes, ordered)
         except _OrdinalFitError:
             ordinal_failed = True
             return
         evaluated.append((loss(scores) if scores else 0, candidate, scores, predictions))
 
-    if len(classes) == 1 or not names:
+    if len(trained_classes) == 1 or not names:
         evaluate(_Candidate(1, (), DummyClassifier(strategy="most_frequent")))
     else:
         for name in names:
             evaluate(_Candidate(1, (name,), DecisionTreeClassifier(
-                max_leaf_nodes=len(classes), random_state=seed)))
+                max_leaf_nodes=len(trained_classes), random_state=seed)))
         top = [candidate.names[0] for _, candidate, _, _ in sorted(evaluated, key=lambda item: item[0])[:5]]
         for pair in combinations(top, 2):
             evaluate(_Candidate(2, pair, DecisionTreeClassifier(max_depth=3, random_state=seed)))
@@ -211,7 +242,9 @@ def fit_model(points: pd.DataFrame, target, feature_kinds: dict[str, str],
                    key=lambda item: (item[1].level, len(item[1].names), item[0]))
         _, candidate, scores, predictions = best
         try:
-            pipeline = candidate.pipeline(feature_kinds).fit(points.loc[:, list(candidate.names)], target)
+            rows = np.concatenate([np.arange(len(target)), np.flatnonzero(alternate >= 0)])
+            pipeline = candidate.pipeline(feature_kinds).fit(
+                points.loc[:, list(candidate.names)].iloc[rows], trained)
         except _OrdinalFitError:
             ordinal_failed = True
             evaluated = [item for item in evaluated if item is not best]

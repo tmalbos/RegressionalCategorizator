@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 
+from core.categories import parse_categories
 from core.session import Session, init_project
 from core.stopping import FAILURE_MESSAGE
 
@@ -34,11 +35,7 @@ def _print_categories(names: tuple[str, ...]) -> None:
 
 
 def _category(answer: str, names: tuple[str, ...]) -> str:
-    if answer.isdecimal() and 1 <= int(answer) <= len(names):
-        return names[int(answer) - 1]
-    if answer in names:
-        return answer
-    raise ValueError("Enter a category name or its number.")
+    return "; ".join(parse_categories(answer, names, allow_numbers=True))
 
 
 def _next(config_path: Path) -> None:
@@ -59,7 +56,8 @@ def _next(config_path: Path) -> None:
             print(f"{number}. {item['point_id']} ({item['lat']:.6f}, {item['lon']:.6f})")
             print(item["evidence"])
         _print_categories(session.category_names)
-        print("Enter s to skip a point or q to quit.")
+        print("Enter s to skip a point or q to quit. If a place could be two categories, "
+              "enter both separated by ;")
         for number, item in enumerate(items, 1):
             while True:
                 try:
@@ -139,7 +137,7 @@ def _status(config_path: Path) -> None:
 def _relabel(config_path: Path, point_id: str) -> None:
     session = Session(config_path)
     _print_categories(session.category_names)
-    print("Enter q to quit.")
+    print("Enter q to quit. Enter two categories separated by ; if it could be either.")
     while True:
         try:
             answer = input(f"New category for {point_id}: ").strip()
@@ -154,7 +152,7 @@ def _relabel(config_path: Path, point_id: str) -> None:
             print(error)
             continue
         session.relabel(point_id, category)
-        print(f"Saved category {category!r} for {point_id}.")
+        print(f"Saved {'categories' if ';' in category else 'category'} {category!r} for {point_id}.")
         return
 
 

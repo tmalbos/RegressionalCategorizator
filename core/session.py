@@ -20,6 +20,7 @@ from pyproj.exceptions import ProjError
 from rasterio.transform import rowcol
 from scipy.spatial import cKDTree
 
+from .categories import label_categories, parse_categories
 from .evidence_loader import Evidence, load_evidence_hook
 from .grid import Grid, format_grid_summary, load_config, load_layers
 from .modeling import FittedModel, fit_model
@@ -31,7 +32,9 @@ from .stopping import StopResult, StoppingSettings, evaluate_stopping
 
 
 _LABEL_COLUMNS = ("point_id", "lat", "lon", "evidence", "category", "category_index",
+                  "category_2", "category_index_2",
                   "batch_id", "timestamp", "model_prediction_before_label")
+_SECOND_CATEGORY_COLUMNS = ("category_2", "category_index_2")
 
 
 @dataclass(frozen=True)
@@ -293,9 +296,9 @@ class Session:
             return [{key: item[key] for key in ("point_id", "lat", "lon", "evidence")} for item in items]
 
     def submit_label(self, point_id: str, category_or_skip: str | None) -> None:
-        """Save a category name immediately. Pass None to skip the point."""
+        """Save one category, or two separated by ';', immediately. Pass None to skip the point."""
         if category_or_skip is not None:
-            category_index = self._category_index(category_or_skip)
+            categories = parse_categories(category_or_skip, self.category_names)
         with _session_lock(self.output_dir):
             batches = self._batches()
             if not batches or batches[-1]["state"] != "pending":
@@ -315,15 +318,14 @@ class Session:
 
             label = {key: point[key] for key in ("point_id", "lat", "lon", "evidence",
                                                 "model_prediction_before_label")}
-            label.update(category=category_or_skip, category_index=category_index,
-                         batch_id=batch["id"], timestamp=_timestamp())
+            label.update(self._category_fields(categories), batch_id=batch["id"], timestamp=_timestamp())
             label.update(point["features"])
-            columns = list(dict.fromkeys([*columns, *point["features"]]))
+            columns = list(dict.fromkeys([*columns, *_SECOND_CATEGORY_COLUMNS, *point["features"]]))
             labels[point_id] = label
             self._save_labels(columns, labels)
             statuses.loc[point_id] = "labeled"
             self._save_status(statuses)
-            self._log(f"Labeled point {point_id} as {category_or_skip!r} in batch {batch['id']}.")
+            self._log(f"Labeled point {point_id} as {'; '.join(categories)!r} in batch {batch['id']}.")
 
     def _category_index(self, category: str) -> int:
         try:
@@ -331,15 +333,30 @@ class Session:
         except ValueError as error:
             raise ValueError(f"Unknown category {category!r}.") from error
 
+    def _category_fields(self, categories: tuple[str, ...]) -> dict:
+        indices = [self._category_index(category) for category in categories]
+        second = len(categories) > 1
+        return {"category": categories[0], "category_index": indices[0],
+                "category_2": categories[1] if second else "",
+                "category_index_2": indices[1] if second else ""}
+
+    def _alternates(self, frame: pd.DataFrame) -> list[int]:
+        if "category_2" not in frame:
+            return [-1] * len(frame)
+        return [self._category_index(name) if isinstance(name, str) and name else -1
+                for name in frame["category_2"]]
+
     def relabel(self, point_id: str, category: str) -> None:
-        index = self._category_index(category)
+        """Replace a label with one category, or two separated by ';'."""
+        categories = parse_categories(category, self.category_names)
         with _session_lock(self.output_dir):
             columns, labels = self._labels()
             if point_id not in labels:
                 raise ValueError(f"Point {point_id!r} has no saved label.")
-            labels[point_id].update(category=category, category_index=index, timestamp=_timestamp())
+            labels[point_id].update(self._category_fields(categories), timestamp=_timestamp())
+            columns = list(dict.fromkeys([*columns, *_SECOND_CATEGORY_COLUMNS]))
             self._save_labels(columns, labels)
-            self._log(f"Relabeled point {point_id} as {category!r}.")
+            self._log(f"Relabeled point {point_id} as {'; '.join(categories)!r}.")
 
     def _training_features(self, labels: pd.DataFrame, prepared=None):
         if prepared is None:
@@ -392,7 +409,8 @@ class Session:
             features, kinds, unavailable = self._training_features(frame)
             targets = [self._category_index(category) for category in frame["category"]]
             model, notices = fit_model(features, targets, kinds, self.category_names, ordered=self.ordered,
-                                       seed=self.seed, class_names=class_names)
+                                       seed=self.seed, class_names=class_names,
+                                       alternates=self._alternates(frame))
             if len(unavailable):
                 notices += (f"Features missing at some labeled locations: {', '.join(unavailable)}.",)
         if model is not None:
@@ -436,11 +454,11 @@ class Session:
         values, _, _ = self._training_features(frame)
         errors = []
         for label, prediction in zip(frame.to_dict("records"), model.predict(values)):
-            actual = self._category_index(label["category"])
-            if prediction != actual:
-                distance = abs(prediction - actual) if self.ordered else 1
+            actual = [self._category_index(name) for name in label_categories(label)]
+            if prediction not in actual:
+                distance = min(abs(prediction - index) for index in actual) if self.ordered else 1
                 errors.append((distance, {"point_id": label["point_id"], "evidence": label["evidence"],
-                                          "category": label["category"],
+                                          "category": "; ".join(label_categories(label)),
                                           "prediction": self.category_names[prediction]}))
         errors.sort(key=lambda item: item[0], reverse=True)
         return [label for _, label in errors[:10]]
@@ -454,7 +472,7 @@ class Session:
             latest = completed[-1] if completed else None
             decision = self._refresh_stopping(batches, labels) if latest else None
             errors = self._misclassified(latest, labels) if decision and decision.verdict == "FAILING" else []
-        counts = Counter(label["category"] for label in labels.values())
+        counts = Counter(name for label in labels.values() for name in label_categories(label))
         active = batches[-1] if batches and batches[-1]["state"] == "pending" else None
         model = latest["model"] if latest else {}
         return {"label_count": len(labels),

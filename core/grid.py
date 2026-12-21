@@ -86,6 +86,8 @@ def load_config(config_path: str | Path) -> dict:
         raise ValueError("Category names must be nonempty strings.")
     if len(set(names)) != len(names):
         raise ValueError("Category names must be unique.")
+    if any(";" in name for name in names):
+        raise ValueError("Category names cannot contain ';'.")
     if not isinstance(categories.get("ordered"), bool):
         raise ValueError("categories.ordered must be true or false.")
 
