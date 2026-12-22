@@ -22,6 +22,7 @@ from scipy.spatial import cKDTree
 
 from .categories import label_categories, parse_categories
 from .evidence_loader import Evidence, load_evidence_hook
+from .explain import explain
 from .grid import Grid, format_grid_summary, load_config, load_layers
 from .modeling import FittedModel, fit_model
 from .pool import PoolRun, build_pool, load_prepared_pool, pool_settings
@@ -340,6 +341,12 @@ class Session:
                 "category_2": categories[1] if second else "",
                 "category_index_2": indices[1] if second else ""}
 
+    def _rules(self) -> list[dict]:
+        return [{"name": rule["name"],
+                 "rungs": {self._category_index(category): variable
+                           for category, variable in rule["ladder"].items()}}
+                for rule in self.config.get("rules", [])]
+
     def _alternates(self, frame: pd.DataFrame) -> list[int]:
         if "category_2" not in frame:
             return [-1] * len(frame)
@@ -395,7 +402,8 @@ class Session:
                        if isinstance(layer.get("class_names"), dict)}
         pool = json.loads((self.output_dir / "pool_cache.json").read_text(encoding="utf-8"))
         key = sha256(json.dumps([self.category_names, self.ordered, self.seed, class_names,
-                                 pool["key"], training]).encode("utf-8")).hexdigest()
+                                 pool["key"], training, *([self._rules()] if self._rules() else [])]
+                                ).encode("utf-8")).hexdigest()
         folder = self.output_dir / "models"
         model_path = folder / f"model_batch_{batch['id']}.joblib"
         rule_path = folder / f"rule_batch_{batch['id']}.txt"
@@ -410,7 +418,7 @@ class Session:
             targets = [self._category_index(category) for category in frame["category"]]
             model, notices = fit_model(features, targets, kinds, self.category_names, ordered=self.ordered,
                                        seed=self.seed, class_names=class_names,
-                                       alternates=self._alternates(frame))
+                                       alternates=self._alternates(frame), rules=self._rules())
             if len(unavailable):
                 notices += (f"Features missing at some labeled locations: {', '.join(unavailable)}.",)
         if model is not None:
@@ -484,6 +492,7 @@ class Session:
                 "agreement": decision.agreement if decision else None,
                 "agreement_within_one": decision.agreement_within_one if decision else None,
                 "agreement_prediction_count": decision.prediction_count if decision else 0,
+                "stop_reasons": list(decision.reasons) if decision else [],
                 "misclassified": errors}
 
     def write_report(self) -> Path:
@@ -504,6 +513,29 @@ class Session:
             values, _, _ = self._training_features(frame, prepared)
             return write_report(self.output_dir, self.config, grid, features, model, frame, values,
                                 batch_id=latest["id"], stopping=decision)
+
+    def explain(self) -> str:
+        """Refit the latest completed batch's labels and describe everything the model search did."""
+        with _session_lock(self.output_dir):
+            batches = self._batches()
+            latest = next((batch for batch in reversed(batches) if batch["state"] == "completed"), None)
+            if latest is None:
+                raise ValueError("No completed batch to explain. Complete a labeling batch first.")
+            _, labels = self._labels()
+            training = {key: label for key, label in labels.items() if int(label["batch_id"]) <= latest["id"]}
+            if not training:
+                raise ValueError("No labels to explain yet.")
+            class_names = {layer["name"]: layer["class_names"] for layer in self.config["layers"]
+                           if isinstance(layer.get("class_names"), dict)}
+            frame = pd.DataFrame.from_dict(training, orient="index")
+            values, kinds, unavailable = self._training_features(frame)
+            targets = [self._category_index(category) for category in frame["category"]]
+            trace = []
+            model, _ = fit_model(values, targets, kinds, self.category_names, ordered=self.ordered,
+                                 seed=self.seed, class_names=class_names,
+                                 alternates=self._alternates(frame), trace=trace, rules=self._rules())
+            return explain(self.output_dir, self.category_names, self.ordered, frame, values, kinds,
+                           unavailable, model, trace, latest["id"])
 
     def finish_batch(self) -> str | None:
         """Close an answered batch and return its stopping verdict."""

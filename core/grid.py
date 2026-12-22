@@ -91,6 +91,31 @@ def load_config(config_path: str | Path) -> dict:
     if not isinstance(categories.get("ordered"), bool):
         raise ValueError("categories.ordered must be true or false.")
 
+    rules = config.get("rules", [])
+    if not isinstance(rules, list):
+        raise ValueError("rules must be a list.")
+    rule_names = set()
+    for rule in rules:
+        name = rule.get("name") if isinstance(rule, dict) else None
+        if not isinstance(name, str) or not name:
+            raise ValueError("Each rule must have a nonempty name.")
+        if name in rule_names:
+            raise ValueError(f"Duplicate rule name {name!r}.")
+        rule_names.add(name)
+        ladder = rule.get("ladder")
+        if not isinstance(ladder, dict) or not ladder:
+            raise ValueError(f"Rule {name!r} needs a 'ladder' that maps categories to variables.")
+        if not categories["ordered"]:
+            raise ValueError(f"Rule {name!r} is a ladder, which needs categories.ordered: true.")
+        for category, variable in ladder.items():
+            if category not in names:
+                raise ValueError(f"Rule {name!r} uses {category!r}, which is not a configured category.")
+            if category == names[0]:
+                raise ValueError(f"Rule {name!r}: {category!r} is the lowest category. It is what remains "
+                                 "when no test passes, so give it no test.")
+            if not isinstance(variable, str) or not variable:
+                raise ValueError(f"Rule {name!r}: the variable for {category!r} must be a name.")
+
     evidence = config.get("evidence")
     if not isinstance(evidence, dict):
         raise ValueError("Configure 'evidence' with a module or enable 'evidence.use_mock'.")

@@ -71,6 +71,9 @@ def _tree_distances(model: FittedModel, points: pd.DataFrame):
     distances = np.full(len(points), np.inf)
     nearest = np.full(len(points), -1, dtype=int)
     sides = np.zeros(len(points), dtype=bool)
+    boundary = getattr(estimator, "boundary_distances", None)
+    if boundary is not None and not points.empty:
+        return boundary(points.loc[:, list(model.feature_names)])
     if not isinstance(estimator, DecisionTreeClassifier) or points.empty:
         return distances, nearest, sides
 

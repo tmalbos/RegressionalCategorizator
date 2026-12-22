@@ -23,6 +23,9 @@ from statsmodels.miscmodels.ordinal_model import OrderedModel
 from statsmodels.tools.sm_exceptions import ConvergenceWarning
 
 
+_LADDER_PASSES = 4
+
+
 @dataclass(frozen=True)
 class FittedModel:
     pipeline: Pipeline
@@ -73,14 +76,110 @@ class _OrdinalLogistic(ClassifierMixin, BaseEstimator):
         return self.classes_[self.predict_proba(X).argmax(axis=1)]
 
 
+class _Ladder(ClassifierMixin, BaseEstimator):
+    """The person's own rule: tests checked from the highest category down, first pass wins.
+
+    rungs is ((category_index, variable), ...). Each step reads "variable > cutoff" for its
+    category and anything that passes no test gets the lowest category. Only the cutoffs are
+    fitted, to match as many labels as possible.
+    """
+
+    def __init__(self, rungs=()):
+        self.rungs = rungs
+
+    def fit(self, X, y):
+        y = np.asarray(y)
+        self.classes_ = np.unique(y)
+        wanted = dict(self.rungs)
+        self.step_classes_ = self.classes_[1:]
+        self.variables_ = tuple(wanted.get(category) for category in self.step_classes_)
+        target = np.searchsorted(self.classes_, y)
+        data = {name: np.asarray(X[name], dtype=float) for name in set(self.variables_) if name}
+        cutoffs = [float(np.median(data[name])) if name else np.inf for name in self.variables_]
+        for _ in range(_LADDER_PASSES):
+            before = list(cutoffs)
+            for step in reversed(range(len(cutoffs))):
+                if self.variables_[step]:
+                    cutoffs[step] = self._best_cutoff(data, target, cutoffs, step)
+            if cutoffs == before:
+                break
+        self.cutoffs_ = tuple(cutoffs)
+        self.used_ = tuple(dict.fromkeys(name for name in self.variables_ if name))
+        spread = {name: data[name].std() for name in self.used_}
+        self.spread_ = {name: float(value) if value > 0 else 1.0 for name, value in spread.items()}
+        return self
+
+    def _positions(self, data, cutoffs) -> np.ndarray:
+        top = np.full(len(next(iter(data.values()))), -1)
+        for step, name in enumerate(self.variables_):
+            if name:
+                top = np.where(data[name] > cutoffs[step], np.maximum(top, step), top)
+        return top + 1
+
+    def _best_cutoff(self, data, target, cutoffs, step) -> float:
+        name = self.variables_[step]
+        values = np.unique(data[name])
+        options = (np.r_[values[0] - 1, (values[1:] + values[:-1]) / 2, values[-1] + 1]
+                   if len(values) > 1 else np.array([values[0] - 1, values[0] + 1]))
+        # On the same variable a lower category must not need a higher cutoff than a higher one.
+        low, high = -np.inf, np.inf
+        for other, other_name in enumerate(self.variables_):
+            if other != step and other_name == name:
+                if other < step:
+                    low = max(low, cutoffs[other])
+                else:
+                    high = min(high, cutoffs[other])
+        options = options[(options >= low) & (options <= high)]
+        if not len(options):
+            return cutoffs[step]
+        others = list(cutoffs)
+        others[step] = np.inf
+        base = self._positions(data, others) - 1
+        passed = data[name][:, None] > options[None, :]
+        positions = np.where(passed, np.maximum(base[:, None], step), base[:, None]) + 1
+        scores = (positions == target[:, None]).sum(axis=0)
+        return float(np.median(options[scores == scores.max()]))
+
+    def predict(self, X) -> np.ndarray:
+        data = {name: np.asarray(X[name], dtype=float) for name in self.used_}
+        return self.classes_[self._positions(data, self.cutoffs_)]
+
+    def predict_proba(self, X) -> np.ndarray:
+        return (self.predict(X)[:, None] == self.classes_[None, :]).astype(float)
+
+    def boundary_distances(self, X):
+        """Distance to the nearest cutoff (in spreads of its variable), which step, and the side."""
+        distance = np.full(len(X), np.inf)
+        nearest = np.full(len(X), -1, dtype=int)
+        side = np.zeros(len(X), dtype=bool)
+        for step, name in enumerate(self.variables_):
+            if not name:
+                continue
+            delta = (np.asarray(X[name], dtype=float) - self.cutoffs_[step]) / self.spread_[name]
+            closer = np.abs(delta) < distance
+            distance[closer], nearest[closer], side[closer] = np.abs(delta)[closer], step, delta[closer] > 0
+        return distance, nearest, side
+
+    def describe(self, category_names: tuple[str, ...]) -> str:
+        lines = ["Ladder rule. Check from the top; the first test that passes decides."]
+        for step in reversed(range(len(self.variables_))):
+            if self.variables_[step]:
+                keyword = "elif" if len(lines) > 1 else "if"
+                lines.append(f"  {keyword} {self.variables_[step]} > {self.cutoffs_[step]:.6g}: "
+                             f"{category_names[self.step_classes_[step]]}")
+        lines.append(f"  else: {category_names[self.classes_[0]]}")
+        return "\n".join(lines)
+
+
 @dataclass(frozen=True)
 class _Candidate:
     level: int
     names: tuple[str, ...]
     estimator: BaseEstimator
+    label: str = ""
 
     def pipeline(self, kinds: dict[str, str]) -> Pipeline:
-        if not self.names:
+        if not self.names or isinstance(self.estimator, _Ladder):
             return Pipeline([("estimator", self.estimator)])
         continuous = [name for name in self.names if kinds[name] == "continuous"]
         categorical = [name for name in self.names if kinds[name] == "categorical"]
@@ -159,15 +258,46 @@ def _l1_logistic(seed: int) -> LogisticRegression:
     return LogisticRegression(**options)
 
 
+def selection_tolerance(ordered: bool, label_count: int) -> float:
+    """How much worse than the best score a simpler recipe may be and still be chosen."""
+    return 0.05 if ordered else 1 / label_count
+
+
+def describe_recipe(estimator) -> str:
+    if isinstance(estimator, DummyClassifier):
+        return "always the most common category"
+    if isinstance(estimator, DecisionTreeClassifier):
+        if estimator.max_depth is None:
+            return f"decision tree (at most {estimator.max_leaf_nodes} outcomes)"
+        return f"decision tree (depth {estimator.max_depth})"
+    if isinstance(estimator, _Ladder):
+        return "ladder of tests"
+    if isinstance(estimator, _OrdinalLogistic):
+        return "points formula (ordered categories)"
+    if isinstance(estimator, LogisticRegression):
+        return ("points formula (ignores weak variables)" if estimator.solver == "saga"
+                else "points formula")
+    if isinstance(estimator, RandomForestClassifier):
+        return "forest of 200 trees voting (no readable rule)"
+    return "boosted trees (no readable rule)"
+
+
 def fit_model(points: pd.DataFrame, target, feature_kinds: dict[str, str],
               category_names: tuple[str, ...], *, ordered: bool, seed: int,
-              class_names: dict | None = None,
-              alternates=None) -> tuple[FittedModel | None, tuple[str, ...]]:
+              class_names: dict | None = None, alternates=None, trace: list | None = None,
+              rules: list[dict] | None = None) -> tuple[FittedModel | None, tuple[str, ...]]:
     """Use stored label features and category indices in corresponding row order.
 
     alternates holds each point's second category index, or -1 for none. Both categories
     are equally valid: the point teaches the model both, and a prediction matching either
     counts as right in the validation scores.
+
+    rules holds the person's own ladders, each {"name": str, "rungs": {category_index: variable}}.
+    Their variables are fixed and only the cutoffs are tuned, so they compete on the same
+    validation as every other recipe and win ties.
+
+    When trace is a list, one dict per recipe tried is appended to it: its level, variables,
+    recipe, scores, whether it was within the tolerance of the best, and whether it was chosen.
     """
     target = np.asarray(target, dtype=np.int64)
     if target.ndim != 1 or len(target) != len(points) or np.any(
@@ -198,6 +328,7 @@ def fit_model(points: pd.DataFrame, target, feature_kinds: dict[str, str],
     names = tuple(name for name in feature_kinds if points[name].nunique() > 1)
     splits = _validation_splits(target, counts, seed) if len(target) > 1 else []
     evaluated = []
+    unfitted = []
     ordinal_failed = False
 
     def loss(scores):
@@ -212,6 +343,7 @@ def fit_model(points: pd.DataFrame, target, feature_kinds: dict[str, str],
                                             splits, trained_classes, ordered)
         except _OrdinalFitError:
             ordinal_failed = True
+            unfitted.append(candidate)
             return
         evaluated.append((loss(scores) if scores else 0, candidate, scores, predictions))
 
@@ -226,6 +358,19 @@ def fit_model(points: pd.DataFrame, target, feature_kinds: dict[str, str],
             evaluate(_Candidate(2, pair, DecisionTreeClassifier(max_depth=3, random_state=seed)))
             logistic = _OrdinalLogistic() if ordered else LogisticRegression(solver="lbfgs", max_iter=1000)
             evaluate(_Candidate(2, pair, logistic))
+        continuous = tuple(name for name in names if feature_kinds[name] == "continuous")
+        for rule in rules or ():
+            rungs = tuple(sorted((index, variable) for index, variable in rule["rungs"].items()
+                                 if index in trained_classes[1:]))
+            unusable = sorted({variable for _, variable in rungs if variable not in continuous})
+            if not ordered or not rungs or unusable:
+                notices.append(f"Your rule {rule['name']!r} was skipped: "
+                               + ("it needs ordered categories." if not ordered else
+                                  f"{', '.join(unusable)} is not a usable continuous variable." if unusable
+                                  else "none of its categories has labels."))
+                continue
+            used = tuple(dict.fromkeys(variable for _, variable in rungs))
+            evaluate(_Candidate(0, used, _Ladder(rungs=rungs), rule["name"]))
         if len(target) >= 15:
             for depth in (2, 3, 4):
                 evaluate(_Candidate(3, names, DecisionTreeClassifier(max_depth=depth, random_state=seed)))
@@ -235,7 +380,8 @@ def fit_model(points: pd.DataFrame, target, feature_kinds: dict[str, str],
                 n_estimators=200, max_depth=4, min_samples_leaf=2, random_state=seed)))
             evaluate(_Candidate(4, names, GradientBoostingClassifier(max_depth=2, random_state=seed)))
 
-    tolerance = 0.05 if ordered else 1 / len(target)
+    tolerance = selection_tolerance(ordered, len(target))
+    tried = list(evaluated)
     while evaluated:
         best_loss = min(item[0] for item in evaluated)
         best = min((item for item in evaluated if item[0] <= best_loss + tolerance + 1e-12),
@@ -247,13 +393,33 @@ def fit_model(points: pd.DataFrame, target, feature_kinds: dict[str, str],
                 points.loc[:, list(candidate.names)].iloc[rows], trained)
         except _OrdinalFitError:
             ordinal_failed = True
+            unfitted.append(candidate)
             evaluated = [item for item in evaluated if item is not best]
         else:
             break
+    final_names = candidate.names
+    if isinstance(candidate.estimator, _Ladder):
+        used = pipeline.named_steps["estimator"].used_
+        final_names = tuple(name for name in candidate.names if name in used)
+    if trace is not None:
+        failed = {id(item) for item in unfitted}
+        for item_loss, item_candidate, item_scores, _ in tried:
+            if id(item_candidate) in failed:
+                continue
+            trace.append({"level": item_candidate.level,
+                          "variables": final_names if item_candidate is candidate else item_candidate.names,
+                          "recipe": (f"your rule {item_candidate.label!r}: " if item_candidate.label else "")
+                                    + describe_recipe(item_candidate.estimator), "scores": item_scores,
+                          "loss": item_loss, "failed": False, "chosen": item_candidate is candidate,
+                          "within_tolerance": item_loss <= best_loss + tolerance + 1e-12})
+        for item_candidate in unfitted:
+            trace.append({"level": item_candidate.level, "variables": item_candidate.names,
+                          "recipe": describe_recipe(item_candidate.estimator), "scores": {},
+                          "loss": None, "failed": True, "chosen": False, "within_tolerance": False})
     if ordinal_failed:
         notices.append("Some ordinal logistic candidates could not be fitted reliably.")
     rule = _describe_rule(pipeline, category_names, class_names or {})
-    return FittedModel(pipeline, candidate.names, candidate.level, rule, scores,
+    return FittedModel(pipeline, final_names, candidate.level, rule, scores,
                        tuple(str(point_id) for point_id in points.index), predictions), tuple(notices)
 
 
@@ -291,6 +457,8 @@ def _describe_rule(pipeline: Pipeline, category_names: tuple[str, ...], class_na
     if isinstance(estimator, DummyClassifier):
         category = categories[estimator.class_prior_.argmax()]
         return f"Always predict {category!r}."
+    if isinstance(estimator, _Ladder):
+        return estimator.describe(category_names)
     columns = _rule_columns(pipeline.named_steps["features"], class_names)
     if isinstance(estimator, DecisionTreeClassifier):
         rule = export_text(estimator, feature_names=[f"@{index}" for index in range(len(columns))],

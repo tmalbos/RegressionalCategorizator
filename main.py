@@ -110,6 +110,9 @@ def _print_stopping(status: dict, *, show_counts: bool = True) -> None:
               f"across {status['agreement_prediction_count']} predictions")
     if status["agreement_within_one"] is not None:
         print(f"Agreement within one category: {status['agreement_within_one']:.1%}")
+    if verdict == "CONTINUE":
+        for reason in status["stop_reasons"]:
+            print(f"Not converged yet: {reason}")
     if verdict == "CONTINUE" and show_counts:
         counts = ", ".join(f"{name} {count}" for name, count in status["labels_per_category"].items())
         print(f"Labels per category: {counts}")
@@ -161,6 +164,10 @@ def _report(config_path: Path) -> None:
     print(f"Report written to {folder}")
 
 
+def _explain(config_path: Path) -> None:
+    print(Session(config_path).explain())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Active-learning geospatial classifier")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -169,6 +176,7 @@ def main() -> None:
         ("next", _next, "Start or resume the next labeling batch"),
         ("status", _status, "Show labels and batch progress"),
         ("report", _report, "Export the model, validation results, and classified map"),
+        ("explain", _explain, "Show what the model search tried, ignored and chose"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("--config", type=Path, required=True)
